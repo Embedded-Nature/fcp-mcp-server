@@ -59,7 +59,7 @@ the whole cut, filmstrips with their waveforms, Final Cut's role colours, a glyp
 per marker kind, a playhead that snaps to cuts, buttons that call the other
 tools.
 
-**Cut it.** 15 grouped tools, 107 operations: trims, splits, silence removal,
+**Cut it.** 15 grouped tools, 108 operations: trims, splits, silence removal,
 markers from transcripts and beats, rough cuts, keyframes and speed ramps,
 transcript edits, cross-NLE export, and a push into a running Final Cut Pro.
 
@@ -793,7 +793,7 @@ ln -s "$PWD/fcp-mcp-server/skill" ~/.claude/skills/final-cut-pro
 
 ## All 107 Operations
 
-The 107 operations below are what the 15 groups in [Tools](#tools) dispatch
+The 108 operations below are what the 15 groups in [Tools](#tools) dispatch
 to — every `action` value the groups accept. The 76 flat-schema operations are
 still callable directly with `FCP_MCP_LEGACY_TOOLS=1`.
 
