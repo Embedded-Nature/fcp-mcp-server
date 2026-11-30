@@ -48,8 +48,12 @@ def test_ramp_on_a_graded_marked_clip_keeps_length_and_lands_on_the_next_frame(t
     assert result["duration_change"] == "0s"
     clip = editor.modifier.root.findall(".//spine/asset-clip")[1]
     mapping = LinearTimeMap.from_element(clip.find("timeMap"))
-    assert abs(mapping.points[-1][1] - 15) < Fraction(1, 1000)
+    assert abs(mapping.source_at(Fraction(2)) - 15) < Fraction(1, 1000)
     assert clip.find("chapter-marker").get("start") == "1s" and clip.find("filter-video") is not None
+    # Written as Final Cut writes a map: on to the media end (60 s) on its 1/120000 s tick; this clip starts at local
+    # zero, so it cannot reach back to the media start without a negative local time and starts at its in-point
+    assert mapping.points[0] == (0, 5) and mapping.points[-1][1] == 60
+    assert all((t * 120000).denominator == 1 and (v * 120000).denominator == 1 for t, v in mapping.points)
 
 
 def test_ramp_refuses_an_animated_effect_and_a_marker_it_would_cut_off(tmp_path):

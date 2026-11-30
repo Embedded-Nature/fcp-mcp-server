@@ -55,6 +55,37 @@ def _representable(value: Fraction) -> Fraction:
     return Fraction(round(value * _TICK), _TICK)
 
 
+def _final_cut_points(points, context):
+    """The map as Final Cut writes one: over the whole media and on its 1/120000 s tick.
+
+    A map that covers only the visible clip, on mixed fine timebases, hung Final Cut 12.3: its audio retiming
+    pre-rolls and draws waveforms past the clip's ends and sampled the curve there without end. Final Cut's own
+    maps run from media start to media end. Outside the clip this one continues at the speed it has at each end
+    (back to the media start before, on to the media end after); inside, every point is kept, rounded to the tick.
+    """
+    def tick(v):
+        return Fraction(round(v * _TICK), _TICK)
+    pts = [(tick(t), tick(v)) for t, v in points]
+    (t0, v0), (t1, v1) = pts[0], pts[1]
+    a0, a1 = context.get("asset_start"), context.get("asset_end")
+    if a0 is not None and v0 > a0:
+        speed = (v1 - v0) / (t1 - t0)
+        back = tick((v0 - a0) / speed)
+        if back <= t0:
+            pts.insert(0, (t0 - back, a0))
+        elif t0 > 0:                                   # no negative local times: reach the media start at zero
+            pts.insert(0, (Fraction(0), a0))
+    (u0, w0), (u1, w1) = pts[-2], pts[-1]
+    if a1 is not None and w1 < a1:
+        speed = (w1 - w0) / (u1 - u0)
+        pts.append((tick(u1 + (a1 - w1) / speed), tick(a1)))
+    clean = [pts[0]]
+    for t, v in pts[1:]:
+        if t > clean[-1][0] and v > clean[-1][1]:
+            clean.append((t, v))
+    return clean
+
+
 def _speed(value) -> Fraction:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("speed must be a finite numeric multiplier, not a string or boolean")
@@ -393,7 +424,8 @@ class RetimeEditor:
                     raise ValueError(f"<{mark.tag}> at {mark.get('start')} would fall outside the retimed clip")
         plan, sequence_duration, delta = self._ripple_plan(clip, context, new_duration, ripple)
         time_map = ET.Element("timeMap", preservesPitch="1" if preserve_pitch else "0", frameSampling=frame_sampling)
-        for time, value in mapping.points:
+        written = _final_cut_points(mapping.points, context) if accept_fcp_export else mapping.points
+        for time, value in written:
             ET.SubElement(time_map, "timept", time=format_exact_seconds(time), value=format_exact_seconds(value), interp="linear")
         # All input, map, source-range and ripple validation completes before mutation.
         for old in clip.findall("timeMap"):
