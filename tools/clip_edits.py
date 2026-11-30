@@ -65,6 +65,17 @@ ACTION_SCHEMAS = {
             "output_path": _OUTPUT,
         },
     },
+    "set_project_name": {
+        "type": "object", "additionalProperties": False,
+        "required": ["filepath", "name"],
+        "properties": {
+            "filepath": _FILE,
+            "name": {"type": "string"},
+            "new_uid": {"type": "boolean", "default": True},
+            "project": {"type": "string"},
+            "output_path": _OUTPUT,
+        },
+    },
     "replace_media": {
         "type": "object", "additionalProperties": False,
         "required": ["filepath", "clip_path", "src"],
@@ -86,6 +97,11 @@ _DESCRIPTIONS = {
         "Rename, re-note or delete existing markers and chapter markers, chosen by their exact text "
         "(optionally only on one clip_path). Each edit must match exactly one marker unless all is true; "
         "all edits are checked before any is applied. Writes a new file after available Apple DTD validation."
+    ),
+    "set_project_name": (
+        "Rename the project and, by default, give it a fresh uid: Final Cut matches an imported project by uid, so an "
+        "edited export that keeps the old name and uid looks like the old version. project picks one by current name. "
+        "Writes a new file after available Apple DTD validation."
     ),
     "replace_media": (
         "Point one asset-clip at a new media file while keeping its place, length, in-point, speed, volume, fades, "
@@ -164,3 +180,9 @@ async def handle_edit_markers(arguments: dict) -> list:
         raise ValueError("edits must list 1..500 marker edits")
     return await _write(arguments, "edit_markers", "_markers",
                         lambda modifier: clip_edits.edit_markers(modifier.root, edits))
+
+
+async def handle_set_project_name(arguments: dict) -> list:
+    return await _write(arguments, "set_project_name", "_named",
+                        lambda modifier: clip_edits.set_project_name(modifier.root, arguments["name"],
+                                                                     arguments.get("new_uid", True), arguments.get("project")))
