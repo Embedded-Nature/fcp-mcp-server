@@ -30,6 +30,15 @@
   until the LUT is chosen once in Final Cut; export, run again, and every clip gets Final Cut's id. Replaces
   an existing Custom LUT instead of stacking.
 
+### Fixed
+- **A music bed (`add_audio` with no parent) lands at the start and runs the whole project.** It
+  attached to the first spine clip found through the name index, which keeps the last clip of a repeated
+  name: on a real project the bed hung off the start-up clip 14 minutes in. Its length came from the
+  first `<sequence>` in the file, which is a compound clip's when one exists (243 s instead of 16 min).
+  And `lane` was ignored. Now: the first storyline clip by position, the project's own sequence, and the
+  lane asked for. `_timeline_duration` reads the project's sequence first, which also corrects
+  `batch_add_markers` and `import_beat_markers` on files with compound clips.
+
 ### Changed
 - **`split_clip`, `trim_clip` and `delete_clips` accept a `clip_path`** wherever they took a name. Final Cut
   names every bladed piece the same, and a name reaches only the last piece (split, trim) or the first
