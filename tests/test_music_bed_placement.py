@@ -51,6 +51,5 @@ async def test_music_bed_starts_at_the_first_clip_and_runs_the_project_length(pr
     index, bed = beds[0]
     assert index == 0                                   # the first clip, not the later "Start"
     assert bed.get("lane") == "-2"
-    t = lambda v: Fraction(v.rstrip("s"))
-    assert t(bed.get("offset")) == 10                   # anchored at the parent's start (its own clock)
-    assert t(bed.get("duration")) == Fraction(1801800, 30000)   # the project's 60.06 s, not the compound's 10 s
+    assert Fraction(bed.get("offset").rstrip("s")) == 10                       # at the parent's start, its clock
+    assert Fraction(bed.get("duration").rstrip("s")) == Fraction(1801800, 30000)   # 60.06 s, not the compound's 10 s
