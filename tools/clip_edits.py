@@ -65,6 +65,19 @@ ACTION_SCHEMAS = {
             "output_path": _OUTPUT,
         },
     },
+    "set_split_edit": {
+        "type": "object", "additionalProperties": False,
+        "required": ["filepath", "clip_path"],
+        "properties": {
+            "filepath": _FILE,
+            "clip_path": _CLIP_PATH,
+            "audio_lead": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0,
+                           "description": "Frames the clip's audio starts before its picture (J-cut)."},
+            "audio_lag": {"type": "integer", "minimum": 0, "maximum": 300, "default": 0,
+                          "description": "Frames the clip's audio runs past its picture (L-cut). 0 and 0 removes a split."},
+            "output_path": _OUTPUT,
+        },
+    },
     "replace_media": {
         "type": "object", "additionalProperties": False,
         "required": ["filepath", "clip_path", "src"],
@@ -86,6 +99,11 @@ _DESCRIPTIONS = {
         "Rename, re-note or delete existing markers and chapter markers, chosen by their exact text "
         "(optionally only on one clip_path). Each edit must match exactly one marker unless all is true; "
         "all edits are checked before any is applied. Writes a new file after available Apple DTD validation."
+    ),
+    "set_split_edit": (
+        "Split edit on a primary-storyline clip: its audio leads its picture (J-cut) and/or trails it (L-cut) by "
+        "whole frames, written as Final Cut's audioStart/audioDuration. Cuts and lengths stay put; needs source "
+        "handles and refuses retimed clips. Writes a new file after available Apple DTD validation."
     ),
     "replace_media": (
         "Point one asset-clip at a new media file while keeping its place, length, in-point, speed, volume, fades, "
@@ -164,3 +182,9 @@ async def handle_edit_markers(arguments: dict) -> list:
         raise ValueError("edits must list 1..500 marker edits")
     return await _write(arguments, "edit_markers", "_markers",
                         lambda modifier: clip_edits.edit_markers(modifier.root, edits))
+
+
+async def handle_set_split_edit(arguments: dict) -> list:
+    return await _write(arguments, "set_split_edit", "_split",
+                        lambda modifier: clip_edits.set_split_edit(modifier.root, arguments["clip_path"],
+                                                                   arguments.get("audio_lead", 0), arguments.get("audio_lag", 0)))
