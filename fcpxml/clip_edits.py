@@ -495,3 +495,23 @@ def set_split_edit(root: ET.Element, clip_path: str, audio_lead: int = 0, audio_
         clip.attrib.pop("audioDuration", None)
     return {"clip_path": clip_path, "name": clip.get("name"), "audio_lead_frames": audio_lead, "audio_lag_frames": audio_lag,
             "audioStart": clip.get("audioStart"), "audioDuration": clip.get("audioDuration"), "previous": before}
+
+
+def set_project_name(root: ET.Element, name: str, new_uid: bool = True, project: Optional[str] = None) -> dict:
+    """Rename a project, and by default give it a fresh uid.
+
+    Final Cut matches an imported project to the library's by uid: an edited export that keeps the old name and
+    uid imports looking like the old version. *project* picks one by its current name when the file holds several.
+    """
+    import uuid
+    if not isinstance(name, str) or not name.strip() or any(c in name for c in "/:\x00"):
+        raise ValueError("name must be a nonempty project name without / or :")
+    projects = [p for p in root.iter("project") if project is None or p.get("name") == project]
+    if len(projects) != 1:
+        raise ValueError(f"Found {len(projects)} projects{' named ' + repr(project) if project else ''}; pass project to pick one")
+    target = projects[0]
+    before = {"name": target.get("name"), "uid": target.get("uid")}
+    target.set("name", name.strip())
+    if new_uid:
+        target.set("uid", str(uuid.uuid4()).upper())
+    return {"previous": before, "name": target.get("name"), "uid": target.get("uid")}

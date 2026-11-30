@@ -108,6 +108,17 @@ ACTION_SCHEMAS = {
             "output_path": _OUTPUT,
         },
     },
+    "set_project_name": {
+        "type": "object", "additionalProperties": False,
+        "required": ["filepath", "name"],
+        "properties": {
+            "filepath": _FILE,
+            "name": {"type": "string"},
+            "new_uid": {"type": "boolean", "default": True},
+            "project": {"type": "string"},
+            "output_path": _OUTPUT,
+        },
+    },
     "replace_media": {
         "type": "object", "additionalProperties": False,
         "required": ["filepath", "clip_path", "src"],
@@ -146,6 +157,11 @@ _DESCRIPTIONS = {
         "Split edit on a primary-storyline clip: its audio leads its picture (J-cut) and/or trails it (L-cut) by "
         "whole frames, written as Final Cut's audioStart/audioDuration. Cuts and lengths stay put; needs source "
         "handles and refuses retimed clips. Writes a new file after available Apple DTD validation."
+    ),
+    "set_project_name": (
+        "Rename the project and, by default, give it a fresh uid: Final Cut matches an imported project by uid, so an "
+        "edited export that keeps the old name and uid looks like the old version. project picks one by current name. "
+        "Writes a new file after available Apple DTD validation."
     ),
     "replace_media": (
         "Point one asset-clip at a new media file while keeping its place, length, in-point, speed, volume, fades, "
@@ -266,3 +282,9 @@ async def handle_set_split_edit(arguments: dict) -> list:
     return await _write(arguments, "set_split_edit", "_split",
                         lambda modifier: clip_edits.set_split_edit(modifier.root, arguments["clip_path"],
                                                                    arguments.get("audio_lead", 0), arguments.get("audio_lag", 0)))
+
+
+async def handle_set_project_name(arguments: dict) -> list:
+    return await _write(arguments, "set_project_name", "_named",
+                        lambda modifier: clip_edits.set_project_name(modifier.root, arguments["name"],
+                                                                     arguments.get("new_uid", True), arguments.get("project")))

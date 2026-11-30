@@ -106,3 +106,21 @@ def test_set_split_edit_through_the_edit_tool(tmp_path, monkeypatch):
                                                                  "audio_lead": 4, "output_path": str(out)}))
     result = json.loads(content[0].text)["result"]
     assert result["audioStart"] == "298/15s" and out.exists()
+
+
+def test_set_project_name_gives_a_fresh_uid(tmp_path, monkeypatch):
+    import asyncio
+    import json
+
+    import server
+    monkeypatch.setenv("FCP_PROJECTS_DIRS", str(tmp_path))
+    modifier = doc(tmp_path, '<asset-clip ref="r2" offset="0s" start="0s" duration="5s" name="A"/>')
+    modifier.root.find(".//project").set("uid", "OLD")
+    modifier.save(str(tmp_path / "in.fcpxml"))
+    out = tmp_path / "out.fcpxml"
+    content = asyncio.run(server.TOOL_HANDLERS["set_project_name"]({"filepath": str(tmp_path / "in.fcpxml"), "name": "Cut Q",
+                                                                   "output_path": str(out)}))
+    result = json.loads(content[0].text)["result"]
+    assert result["previous"] == {"name": "P", "uid": "OLD"} and result["name"] == "Cut Q" and result["uid"] != "OLD"
+    with pytest.raises(ValueError, match="without / or :"):
+        clip_edits.set_project_name(modifier.root, "a/b")
