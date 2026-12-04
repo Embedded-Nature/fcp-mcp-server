@@ -1,4 +1,4 @@
-"""speed ramps on graded, marked clips Final Cut exported, and split (J/L) edits."""
+"""Speed ramps on graded, marked clips Final Cut exported, and split (J/L) edits."""
 
 import xml.etree.ElementTree as ET
 from fractions import Fraction
