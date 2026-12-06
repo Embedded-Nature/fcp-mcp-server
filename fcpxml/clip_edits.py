@@ -324,3 +324,212 @@ def edit_markers(root: ET.Element, edits: List[dict]) -> List[dict]:
         report.append({"match": edit["match"], "markers": len(hits),
                         "action": "deleted" if edit.get("delete") else "changed"})
     return report
+
+
+_VIDEO_FILTERS = ("filter-video", "filter-video-mask")
+# Children allowed AFTER the video filters, per clip kind (Apple DTD 1.10-1.14).
+_AFTER_VIDEO_FILTERS = ("filter-audio", "metadata")
+_FILTER_CLIPS = ("asset-clip", "clip", "ref-clip", "sync-clip", "mc-clip", "video")
+
+
+def copy_filters(root: ET.Element, from_clip_path: str, to_clip_paths: List[str],
+                 names: Optional[List[str]] = None, replace: bool = True) -> List[dict]:
+    """Copy video effects Final Cut wrote on one clip onto other clips.
+
+    Effects such as Custom LUT keep their settings in opaque, Final Cut-encoded
+    params (the chosen LUT file is a Motion-encoded reference): writing one by
+    hand imports as "Missing Custom LUT". Copying the element Final Cut wrote is
+    exact. *names* picks effects by their name attribute (default: every video
+    effect on the source). With *replace*, a target's existing effect with the
+    same effect ref is replaced instead of stacked.
+    """
+    found, _ = paths(root)
+    source = found.get(from_clip_path)
+    if source is None or source.tag not in _FILTER_CLIPS:
+        raise ValueError(f"No clip at from_clip_path {from_clip_path}")
+    filters = [f for f in source if f.tag in _VIDEO_FILTERS and (names is None or f.get("name") in names)]
+    if not filters:
+        raise ValueError(f"{from_clip_path} has no video effect" + (f" named {', '.join(names)}" if names else ""))
+    if names:
+        missing = set(names) - {f.get("name") for f in filters}
+        if missing:
+            raise ValueError(f"{from_clip_path} has no video effect named {', '.join(sorted(missing))}")
+    if len(set(to_clip_paths)) != len(to_clip_paths):
+        raise ValueError("to_clip_paths lists the same clip twice")
+    targets = []
+    for p in to_clip_paths:
+        clip = found.get(p)
+        if clip is None or clip.tag not in _FILTER_CLIPS:
+            raise ValueError(f"No clip at {p}")
+        if clip is source:
+            raise ValueError(f"{p} is the source clip")
+        targets.append((p, clip))
+    import copy
+    report = []
+    for p, clip in targets:
+        refs = {f.get("ref") for f in filters}
+        if replace:
+            for old in [c for c in clip if c.tag in _VIDEO_FILTERS and c.get("ref") in refs]:
+                clip.remove(old)
+        index = len(clip)
+        for i, child in enumerate(clip):
+            if child.tag in _AFTER_VIDEO_FILTERS:
+                index = i
+                break
+        for f in filters:
+            twin = copy.deepcopy(f)
+            twin.tail = None
+            clip.insert(index, twin)
+            index += 1
+        report.append({"clip_path": p, "name": clip.get("name"), "effects": [f.get("name") for f in filters]})
+    return report
+
+
+def set_custom_lut(root: ET.Element, clip_paths: List[str], reference: str,
+                   input_space: str = "Rec. 709", output_space: str = "Rec. 709",
+                   mix: Optional[float] = None) -> List[dict]:
+    """Put Final Cut's Custom LUT effect on each clip, pointing at *reference* ("<md5>:<name>").
+
+    An existing Custom LUT on a clip is replaced, never stacked.
+    """
+    from . import custom_lut as cl
+    for label, space in (("input", input_space), ("output", output_space)):
+        if space not in cl.COLOR_SPACES:
+            raise ValueError(f"{label} color space must be one of {', '.join(cl.COLOR_SPACES)}")
+    if mix is not None and (isinstance(mix, bool) or not isinstance(mix, (int, float)) or not 0 <= mix <= 1):
+        raise ValueError("mix must be between 0 and 1")
+    if len(set(clip_paths)) != len(clip_paths):
+        raise ValueError("clip_paths lists the same clip twice")
+    found, _ = paths(root)
+    targets = []
+    for p in clip_paths:
+        clip = found.get(p)
+        if clip is None or clip.tag not in _FILTER_CLIPS:
+            raise ValueError(f"No clip at {p}")
+        targets.append((p, clip))
+    resources = root.find("resources")
+    effect = next((e for e in resources.findall("effect") if e.get("uid") == cl.EFFECT_UID), None)
+    if effect is None:
+        taken = {e.get("id") for e in root.iter() if e.get("id")}
+        n = 1
+        while f"r_lut{n}" in taken:
+            n += 1
+        effect = ET.Element("effect", {"id": f"r_lut{n}", "name": cl.EFFECT_NAME, "uid": cl.EFFECT_UID})
+        first_media = next((i for i, c in enumerate(resources) if c.tag in ("asset", "media")), len(resources))
+        resources.insert(first_media, effect)
+    ref = effect.get("id")
+    value = cl.lut_param_value(reference)
+    config = cl.effect_config()
+    report = []
+    for p, clip in targets:
+        for old in [c for c in clip if c.tag == "filter-video" and c.get("ref") == ref]:
+            clip.remove(old)
+        lut = ET.Element("filter-video", {"ref": ref, "name": cl.EFFECT_NAME})
+        ET.SubElement(lut, "data", {"key": "effectConfig"}).text = config
+        ET.SubElement(lut, "param", {"name": "LUT", "key": "3", "value": value})
+        ET.SubElement(lut, "param", {"name": "Input", "key": "100/101", "value": cl.COLOR_SPACES[input_space]})
+        ET.SubElement(lut, "param", {"name": "Output", "key": "100/102", "value": cl.COLOR_SPACES[output_space]})
+        if mix is not None:
+            ET.SubElement(lut, "param", {"name": "Mix", "key": "99990", "value": f"{mix:g}"})
+        index = len(clip)
+        for i, child in enumerate(clip):
+            if child.tag in _AFTER_VIDEO_FILTERS:
+                index = i
+                break
+        clip.insert(index, lut)
+        report.append({"clip_path": p, "name": clip.get("name")})
+    return report
+
+
+def set_project_name(root: ET.Element, name: str, new_uid: bool = True, project: Optional[str] = None) -> dict:
+    """Rename a project, and by default give it a fresh uid.
+
+    Final Cut matches an imported project to the library's by uid: an edited export that keeps the old name and
+    uid imports looking like the old version. *project* picks one by its current name when the file holds several.
+    """
+    import uuid
+    if not isinstance(name, str) or not name.strip() or any(c in name for c in "/:\x00"):
+        raise ValueError("name must be a nonempty project name without / or :")
+    projects = [p for p in root.iter("project") if project is None or p.get("name") == project]
+    if len(projects) != 1:
+        raise ValueError(f"Found {plural(len(projects), 'project')}{' named ' + repr(project) if project else ''}; pass project to pick one")
+    target = projects[0]
+    before = {"name": target.get("name"), "uid": target.get("uid")}
+    target.set("name", name.strip())
+    if new_uid:
+        target.set("uid", str(uuid.uuid4()).upper())
+    return {"previous": before, "name": target.get("name"), "uid": target.get("uid")}
+
+
+def _split_duration(clip: ET.Element, assets: dict, label: str) -> Fraction:
+    try:
+        if clip.get("duration"):
+            return _t(clip.get("duration"))
+        asset = assets.get(clip.get("ref")) if clip.tag == "asset-clip" else None
+        if asset is not None and asset.get("duration"):
+            # Implicit: what is left of the media after the clip's own in-point.
+            used = _t(clip.get("start")) - _t(asset.get("start")) if clip.get("start") else Fraction(0)
+            return _t(asset.get("duration")) - used
+    except (ValueError, ZeroDivisionError) as exc:
+        raise ValueError(f"Cannot determine {label} duration: {exc}") from exc
+    raise ValueError(f"Cannot determine {label} duration")
+
+
+def set_split_edit(root: ET.Element, clip_path: str, audio_lead: int = 0, audio_lag: int = 0) -> dict:
+    """Make a split edit on a primary-storyline clip: its audio starts *audio_lead* frames before its picture
+    (a J-cut, the next scene heard first) and/or runs *audio_lag* frames past it (an L-cut).
+
+    Written the way Final Cut exports a split edit: ``audioStart`` and ``audioDuration`` on the clip, in its
+    local time, overlapping the neighbouring clip's audio. Pass 0 and 0 to remove a split. The picture cut, the
+    clip's length and every other clip stay where they are. Refused when the source has no media there (handle),
+    when the overlap would run past the neighbouring clip, and on retimed clips (local time is not source time).
+    """
+    from .rational import format_exact_seconds
+    for name, value in (("audio_lead", audio_lead), ("audio_lag", audio_lag)):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 300:
+            raise ValueError(f"{name} must be a whole number of frames, 0..300")
+    _, parents = paths(root)
+    clip = resolve(root, clip_path, tags=("asset-clip",))
+    spine = parents.get(clip)
+    sequence = parents.get(spine) if spine is not None else None
+    if spine is None or spine.tag != "spine" or sequence is None or sequence.tag != "sequence" or clip.get("lane"):
+        raise ValueError(f"{clip_path} is not on a sequence's primary storyline")
+    if clip.find("timeMap") is not None:
+        raise ValueError(f"{clip_path} is retimed; a split edit on a retimed clip is not supported")
+    assets = _assets(root)
+    asset = assets.get(clip.get("ref"))
+    if asset is None or asset.get("hasAudio") != "1" or clip.get("srcEnable") == "video":
+        raise ValueError(f"{clip_path} has no audio to split")
+    formats = {f.get("id"): f for f in root.iter("format")}
+    fmt = formats.get(sequence.get("format"))
+    if fmt is None or not fmt.get("frameDuration"):
+        raise ValueError("The sequence's frameDuration is required")
+    frame = _t(fmt.get("frameDuration"))
+    start = _t(clip.get("start"))
+    lead, lag = audio_lead * frame, audio_lag * frame
+    media_start = _t(asset.get("start"))
+    before = {"audioStart": clip.get("audioStart"), "audioDuration": clip.get("audioDuration")}
+    if lead or lag:
+        duration = _split_duration(clip, assets, "target clip")
+        media_end = media_start + _t(asset.get("duration")) if asset.get("duration") else None
+        if start - lead < media_start:
+            raise ValueError(f"Only {float(start - media_start):.3f}s of media before the in-point; "
+                             f"a {audio_lead}-frame lead needs {float(lead):.3f}s")
+        if media_end is not None and start + duration + lag > media_end:
+            raise ValueError(f"Only {float(media_end - start - duration):.3f}s of media after the out-point; "
+                             f"a {audio_lag}-frame lag needs {float(lag):.3f}s")
+        # A neighbouring audition is as long as its active take, its first child.
+        siblings = [c[0] if c.tag == "audition" and len(c) else c
+                    for c in spine if c.tag != "transition" and c.get("lane") is None]
+        i = siblings.index(clip)
+        if lead and (i == 0 or lead >= _split_duration(siblings[i - 1], assets, "preceding clip")):
+            raise ValueError("The lead would run past the start of the clip before it")
+        if lag and (i + 1 >= len(siblings) or lag >= _split_duration(siblings[i + 1], assets, "following clip")):
+            raise ValueError("The lag would run past the end of the clip after it")
+        clip.set("audioStart", format_exact_seconds(start - lead))
+        clip.set("audioDuration", format_exact_seconds(duration + lead + lag))
+    else:
+        clip.attrib.pop("audioStart", None)
+        clip.attrib.pop("audioDuration", None)
+    return {"clip_path": clip_path, "name": clip.get("name"), "audio_lead_frames": audio_lead, "audio_lag_frames": audio_lag,
+            "audioStart": clip.get("audioStart"), "audioDuration": clip.get("audioDuration"), "previous": before}

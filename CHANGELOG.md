@@ -3,6 +3,124 @@
 ## [Unreleased]
 
 ### Added
+- **`edit.set_project_name`**: rename the project and, by default, give it a fresh uid. Final Cut matches an
+  imported project to the library's by uid, so an edited export that keeps the old name and uid imports looking
+  like the version it came from. `project` picks one by its current name when the file holds several.
+- **`set_speed_curve(accept_fcp_export=true)`** retimes the clips of a graded Final Cut export, which it refused
+  before: every clip there carries a static Custom LUT, some carry chapter markers, Final Cut writes a constant
+  speed as two `smooth2` points, and a ramp integrated from its odd source timebase overflows the 32-bit
+  denominator. With the flag, static effects and markers keep their clip-local times (a length that would leave a
+  marker outside the clip is refused), a two-point `smooth2` map is read by its exact ends, and baked points round
+  to Final Cut's 1/120000 s tick. `list_speed_points` reports `supported_with_accept_fcp_export`. Without the flag
+  nothing changes.
+- **`edit.set_split_edit`**: a J-cut or L-cut on a primary-storyline clip. Its audio leads the picture or runs past
+  it by whole frames, written as Final Cut's `audioStart`/`audioDuration`. Cuts and lengths stay put; it needs
+  source handles, stays inside the neighbouring clip and refuses retimed clips.
+
+### Fixed
+- **A music bed (`add_audio` with no parent) lands at the start and runs the whole project.** It
+  attached to the first spine clip found through the name index, which keeps the last clip of a repeated
+  name: on a real project the bed hung off the start-up clip 14 minutes in. Its length came from the
+  first `<sequence>` in the file, which is a compound clip's when one exists (243 s instead of 16 min).
+  And `lane` was ignored. Now: the first storyline clip by position, the project's own sequence, and the
+  lane asked for. `_timeline_duration` reads the project's sequence first, which also corrects
+  `batch_add_markers` and `import_beat_markers` on files with compound clips.
+- Music beds use DTD-safe child order on titles, multicam clips, and other opening clips.
+  They start with the active take of an opening audition and cover leading transitions.
+- `edit.add_audio` checks new audio sources against the configured read roots and requires a nonzero integer lane.
+- Project rename and other clip edits accept a matching `expected_sha256` through the shared project guard.
+- A ramp map covers the whole clip on frame durations that are not a whole number of 1/120000 s ticks (47.952 fps),
+  and a very slow speed no longer collapses two points into a division by zero.
+- A trimmed export gets its media pre-roll: the clip's local start moves, and its markers, keywords, ratings and
+  keyframes move with it. Timeline position, length and source frames are unchanged.
+- A retime that would newly cut off a keyword, rating or marker range is refused.
+- `edit.set_split_edit` reads an implicit clip duration and skips transitions when finding the neighbouring clips.
+- Writing a `.fcpxmld` bundle refuses a sidecar symlink that resolves outside the source bundle.
+- With `FCP_PROJECTS_DIRS` set, `edit.insert_clip`, `edit.add_connected_clip`, `apply_template` and
+  `import_edl_json` refuse a media source outside the roots. Every media `src` is judged on the file it names:
+  `file://` URLs are decoded and `~` is expanded before the check, other URI forms are refused, and a path that
+  uses `..` is judged on where it really lands.
+- Saving a `.fcpxmld` bundle never writes through a symlink in or at the destination.
+- A retime keeps its media edges inside FCPXML's 32-bit time denominators, and never writes two points on
+  one source time at either edge.
+- New assets in an FCPXML 1.8 or earlier document are written with `asset@src`, which those versions require.
+- A music bed on a project with no sequence duration counts clips that state no duration, and is refused
+  when the length cannot be known.
+- `edit.set_split_edit` works beside an audition.
+- `deliver.push_to_fcp` refuses a `.fcpxmld` whose document or sidecar links outside the bundle, and refuses to
+  write into an earlier import copy that contains a symlink.
+- **A ramp written with `accept_fcp_export` no longer hangs Final Cut 12.3 on import.** A map that covered only
+  the visible clip, on mixed fine timebases, made Final Cut's audio retiming sample the curve past the clip's ends
+  without end (`OZSpline::sampleSplineSegments`, CPU and memory climbing). The map now runs from the media start to
+  the media end like Final Cut's own, continuing at each end's speed outside the clip, with every point on the
+  1/120000 s tick. Inside the clip nothing changes.
+
+## [0.38.0] - 2026-12-04
+
+New operations only: no existing call returns anything different.
+
+### Added
+- **`edit.copy_filters`**: copy the video effects Final Cut wrote on one clip onto other clips, exactly as
+  written, replacing a target's existing effect of the same kind unless `replace: false`. Final Cut keeps a
+  Custom LUT's chosen file as a Motion-encoded reference inside its `LUT` param, so a hand-written one
+  imports as "Missing Custom LUT". Apply the LUT to one clip in Final Cut, export, and copy it to the rest.
+- **`edit.set_custom_lut`**: Final Cut's built-in Custom LUT effect on clips by `clip_path`, from a `.cube`.
+  The LUT param is Motion's encoding of an archived `"<md5>:<name>"` (8-byte length, `*`, binary plist,
+  base64 over `*-0-9A-Za-z`). The encoder reproduces a Final Cut 12 export byte for byte. The id is Final
+  Cut's own, not the MD5 of the file: on Final Cut 12, a `.cube` whose MD5 is `97f8b346…` was registered as
+  `c8adacad…`. So the action reuses the id Final Cut already wrote for a LUT of the same name in the
+  timeline, or takes `lut_id`. Otherwise it writes the file's MD5 as a placeholder, which shows Offline
+  until the LUT is chosen once in Final Cut; export, run again, and every clip gets Final Cut's id. Replaces
+  an existing Custom LUT instead of stacking.
+
+## [0.37.2] - 2026-12-03
+
+One output change: setting a new speed on a clip that is already retimed now keeps its frame sampling.
+
+### Fixed
+- **Re-speeding a retimed clip no longer resets its frame sampling to Normal.** `set_speed_curve`
+  without `frame_sampling` wrote `floor` over whatever the clip carried. It now keeps the clip's own;
+  pass `frame_sampling="floor"` for the old result.
+
+### Added
+- `frame_sampling` accepts `optical-flow-frc` (FCPXML 1.12 and later) and `vsa-motion-blur`
+  (FCPXML 1.15). An older file is refused with a reason.
+- `reset_speed` reports `removed_frame_sampling` so it can be passed back.
+
+Checked in Final Cut Pro 13.0 on a generated test clip: `frame-blending` and `optical-flow` came back
+unchanged after import and export. `vsa-motion-blur` is written to the file, but at 150% Final Cut
+exported that clip as `nearest-neighbor`, so check the clip's Video Quality after importing.
+
+## [0.37.1] - 2026-12-03
+
+Fixes for Final Cut Pro 13.0 files. No call that worked before returns anything different, except that
+the marker case below now writes valid XML. A real 13.0 export and import round trip is not yet checked.
+
+### Fixed
+- **FCPXML 1.15 (Final Cut Pro 13.0): a marker added to a `<video>` with Natural Motion Blur** was
+  written before `<adjust-natural-motion-blur>`, which Apple's 1.15 DTD rejects. Writers and the
+  keyframe editor now rank the element, and the order check no longer warns on a valid file.
+- **A clip with a fixed Natural Motion Blur amount can be retimed.** `set_speed_curve` refused it as
+  an unknown adjustment. An animated amount is still refused.
+
+### Changed
+- The Claude Code plugin's `.mcp.json` pins `fcp-mcp-server` to the release version, and the version
+  test covers it.
+- Docs: `docs/QUESTIONS.md`, `docs/WITH-JUMPER.md`, and README compatibility and comparison lines
+  brought up to date for Final Cut Pro 13.0.
+
+## [0.37.0] - 2026-12-02
+
+New operations and a fix. The one behaviour change: calls may now pass a `clip_path`; calls that pass names behave as before.
+
+Thanks to **@ICeZer0** (audio enhancements, media replacement, marker editing, #62) and **@Bouliw**
+(Final Cut Pro Trial, #56).
+
+### Fixed
+- **Live mode works with the Final Cut Pro free trial** (#56): when `Final Cut Pro Trial.app` is the only
+  Final Cut installed, listing libraries and pushing a timeline now address it by name.
+
+### Added
 - **`edit.set_audio_enhancements`**: Final Cut's audio enhancements on clips chosen by `clip_path`, written
   the way Final Cut 12 exports them, as `<audio-channel-source>` children in DTD order: Voice Isolation,
   Loudness (amount, uniformity), Noise Removal, Hum Removal (50/60 Hz) and the EQ preset (`voice_enhance` and

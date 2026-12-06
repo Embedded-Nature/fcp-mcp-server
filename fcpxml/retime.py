@@ -21,10 +21,15 @@ _ORDINARY = {"asset-clip", "video", "audio"}
 _CLIPS = _ORDINARY | {"clip", "ref-clip", "mc-clip", "sync-clip", "title"}
 _TIMED = _CLIPS | {"gap", "spine", "transition", "caption"}
 _ANIMATED_INTRINSICS = {"adjust-transform", "adjust-blend", "adjust-volume"}
+_STATIC_FILTERS = {"filter-video", "filter-audio"}
+_MARKERS = {"marker", "chapter-marker", "keyword", "rating"}
 _STATIC_INTRINSICS = {
     "adjust-crop", "adjust-corners", "adjust-conform", "adjust-panner",
     "adjust-colorConform", "adjust-360-transform", "adjust-reorient",
     "adjust-orientation", "adjust-stereo-3D",
+    # FCPXML 1.15. Apple's 13.0 notes list full support on retimed footage; a
+    # keyframed amount is still refused below like any other animated static.
+    "adjust-natural-motion-blur",
 }
 
 
@@ -37,6 +42,66 @@ def _native_time(value: Fraction) -> Fraction:
     return value
 
 
+# Final Cut's own tick: 1/120000 s divides every broadcast frame duration. With accept_fcp_export, a ramp integrated
+# from a source start Final Cut wrote on an odd timebase that exceeds the 32-bit denominator is rounded to the tick
+# (under 5 microseconds, far inside a frame) instead of refusing the ramp.
+_TICK = 120000
+
+
+def _same(value: Fraction) -> Fraction:
+    return value
+
+
+def _representable(value: Fraction) -> Fraction:
+    if -(2**63) <= value.numerator < 2**63 and value.denominator < 2**32:
+        return value
+    return Fraction(round(value * _TICK), _TICK)
+
+
+def _final_cut_points(points, context):
+    """The map as Final Cut writes one: over the whole media and on its 1/120000 s tick.
+
+    A map that covers only the visible clip, on mixed fine timebases, hung Final Cut 12.3: its audio retiming
+    pre-rolls and draws waveforms past the clip's ends and sampled the curve there without end. Final Cut's own
+    maps run from media start to media end. Outside the clip this one continues at the speed it has at each end
+    (back to the media start before, on to the media end after); inside, every point is kept, rounded to the tick.
+
+    Local times cannot be negative, so when the pre-roll needs more room than the clip's local start gives, the
+    local origin moves later by whole frames. Returns ``(points, new_local_start)``; the caller moves everything
+    else on the clip's local clock by the same amount.
+    """
+    def tick(v):
+        return Fraction(round(v * _TICK), _TICK)
+
+    def edge(v, inward):
+        # asset start + duration on two odd timebases can need more than 32 bits.
+        return v if _representable(v) == v else Fraction(inward(v * _TICK), _TICK)
+
+    frame = context["frame_duration"]
+    a0, a1 = edge(context["asset_start"], math.ceil), edge(context["asset_end"], math.floor)
+    (t0, v0), (t1, v1) = points[0], points[1]
+    back = (v0 - a0) * (t1 - t0) / (v1 - v0)
+    new_start = math.ceil(back / frame) * frame if back > t0 else t0
+    moved = [(t + new_start - t0, v) for t, v in points]
+
+    def place(t, v):
+        # A frame time off the tick (47.952 fps) stays exact: rounding it could end the map before the clip.
+        return (t, min(max(tick(v), a0), a1)) if tick(t) == t else (t, v)
+
+    pts = [place(t, v) for t, v in moved]
+    if any(b[0] <= a[0] or b[1] <= a[1] for a, b in zip(pts, pts[1:])):
+        pts = moved                                    # a source span under one tick: rounding would fold points
+    # The two extensions round outward in time, so even a handle shorter than a tick gets its own point.
+    # No extension when rounding already put the end point on the media edge: two points on one source time.
+    if v0 > a0 and pts[0][1] > a0:
+        pts.insert(0, (Fraction(math.floor((new_start - back) * _TICK), _TICK), a0))
+    (u0, w0), (u1, w1) = moved[-2], moved[-1]
+    if w1 < a1 and pts[-1][1] < a1:
+        end = u1 + (a1 - w1) * (u1 - u0) / (w1 - w0)
+        pts.append((Fraction(math.ceil(end * _TICK), _TICK), a1))
+    return pts, new_start
+
+
 def _speed(value) -> Fraction:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError("speed must be a finite numeric multiplier, not a string or boolean")
@@ -47,6 +112,23 @@ def _speed(value) -> Fraction:
     if not finite or not 0 < value <= 100:
         raise ValueError("speed must satisfy 0 < speed <= 100")
     return Fraction(str(value))
+
+
+# Final Cut's retime "Video Quality" choices, and the first FCPXML version whose DTD
+# accepts each one (None: every version this editor reads).
+FRAME_SAMPLING = {
+    "floor": None,
+    "nearest-neighbor": None,
+    "frame-blending": None,
+    "optical-flow-classic": None,
+    "optical-flow": None,
+    "optical-flow-frc": "1.12",
+    "vsa-motion-blur": "1.15",
+}
+
+
+def _version_tuple(version):
+    return tuple(int(part) for part in version.split(".") if part.isdigit())
 
 
 class LinearTimeMap:
@@ -62,7 +144,7 @@ class LinearTimeMap:
         self._values = tuple(point[1] for point in self.points)
 
     @classmethod
-    def from_element(cls, element: ET.Element):
+    def from_element(cls, element: ET.Element, two_point_smooth: bool = False):
         if element.tag != "timeMap":
             raise ValueError("Expected a timeMap element")
         points = []
@@ -70,7 +152,9 @@ class LinearTimeMap:
             if point.tag != "timept" or set(point.attrib) - {"time", "value", "interp"}:
                 raise ValueError("Unsupported timeMap point or smooth interpolation handles")
             # Apple's default is smooth2. Missing interp must not become linear.
-            if point.get("interp") != "linear":
+            # two_point_smooth (accept_fcp_export): Final Cut writes a constant speed as two explicit smooth2
+            # points; the ends, the visible source range, are exact whatever the interpolation between them.
+            if point.get("interp") != "linear" and not (two_point_smooth and len(element) == 2 and point.get("interp") == "smooth2"):
                 raise ValueError("Only explicit linear timeMap interpolation is supported")
             if point.get("time") is None or point.get("value") is None:
                 raise ValueError("timeMap points require time and value")
@@ -115,7 +199,8 @@ class RetimeEditor:
         self.modifier = modifier
 
     def _context(self, clip, parents):
-        reasons = []
+        # soft: what Final Cut's own exports carry and a retime leaves intact; editable only with accept_fcp_export.
+        reasons, soft = [], []
         spine = parents.get(clip)
         sequence = parents.get(spine)
         project = parents.get(sequence)
@@ -174,7 +259,14 @@ class RetimeEditor:
             maps = clip.findall("timeMap")
             if len(maps) > 1:
                 raise ValueError("Multiple timeMap elements are ambiguous")
-            mapping = LinearTimeMap.from_element(maps[0]) if maps else None
+            mapping = None
+            if maps:
+                try:
+                    mapping = LinearTimeMap.from_element(maps[0])
+                except ValueError as exc:
+                    mapping = LinearTimeMap.from_element(maps[0], two_point_smooth=True)   # re-raises anything else
+                    soft.append(str(exc))
+                    result["smooth_ends_only"] = True      # ends exact; no speed between them is claimed
             result["time_map"] = mapping
             source_start = mapping.source_at(start) if mapping else start
             source_end = mapping.source_at(start + duration) if mapping else start + duration
@@ -194,24 +286,31 @@ class RetimeEditor:
                 continue
             if child.tag in _STATIC_INTRINSICS and child.find(".//keyframeAnimation") is None:
                 continue
+            # A static effect (a LUT, an EQ) has no timing to remap; markers sit at clip-local times, which a
+            # retime keeps (set_speed_curve refuses a length that would leave one outside the clip).
+            if (child.tag in _STATIC_FILTERS and child.find(".//keyframe") is None) or child.tag in _MARKERS:
+                soft.append(f"<{child.tag}> has unsupported child/effect/anchor timing for retiming")
+                continue
             reasons.append(f"<{child.tag}> has unsupported child/effect/anchor timing for retiming")
         result["reasons"] = list(dict.fromkeys(reasons))
+        result["soft_reasons"] = list(dict.fromkeys(soft))
         return result
 
-    def _target(self, clip_path, *, editable=True):
+    def _target(self, clip_path, *, editable=True, accept_fcp_export=False):
         paths, parents = _inventory(self.modifier.root)
         if not isinstance(clip_path, str) or clip_path not in paths or paths[clip_path].tag not in _CLIPS:
             raise ValueError("clip_path must exactly match a clip_path returned by list_speed_points")
         clip = paths[clip_path]
         context = self._context(clip, parents)
-        if editable and context["reasons"]:
-            raise ValueError("Unsupported speed target: " + "; ".join(context["reasons"]))
+        refused = context["reasons"] + ([] if accept_fcp_export else context["soft_reasons"])
+        if editable and refused:
+            raise ValueError("Unsupported speed target: " + "; ".join(refused))
         return clip, context
 
     def _describe(self, path, clip, context):
         mapping = context["time_map"]
         points = []
-        if mapping is not None and context["start"] is not None:
+        if mapping is not None and context["start"] is not None and not context.get("smooth_ends_only"):
             for index, (time, value) in enumerate(mapping.points):
                 speed = None
                 if index + 1 < len(mapping.points):
@@ -225,7 +324,9 @@ class RetimeEditor:
         return {"clip_path": path, "name": clip.get("name", ""), "tag": clip.tag,
                 "start": clip.get("start", "0s"), "duration": clip.get("duration"),
                 "frame_duration": format_exact_seconds(context["frame_duration"]) if context["frame_duration"] else None,
-                "supported": not context["reasons"], "unsupported_reasons": context["reasons"],
+                "supported": not context["reasons"] and not context["soft_reasons"],
+                "unsupported_reasons": list(dict.fromkeys(context["reasons"] + context["soft_reasons"])),
+                "supported_with_accept_fcp_export": not context["reasons"],
                 "has_time_map": bool(raw_maps), "speed_points": points, "raw_time_maps": raw_maps,
                 "source_start": format_exact_seconds(context["source_start"]) if context["source_start"] is not None else None,
                 "source_end": format_exact_seconds(context["source_end"]) if context["source_end"] is not None else None,
@@ -277,7 +378,7 @@ class RetimeEditor:
         return points
 
     @staticmethod
-    def _bake(points, frame, local_start, source_start):
+    def _bake(points, frame, local_start, source_start, round_ticks=False):
         values = [(local_start, source_start)]
         consumed = Fraction(0)
         for (left, speed, transition), (right, next_speed, _next_transition) in zip(points, points[1:]):
@@ -291,9 +392,28 @@ class RetimeEditor:
                 integral = speed * elapsed
                 if ramp:
                     integral += (next_speed - speed) * elapsed * elapsed / (2 * width)
-                values.append((local_start + left + elapsed, source_start + consumed + integral))
+                values.append((local_start + left + elapsed, (_representable if round_ticks else _same)(source_start + consumed + integral)))
             consumed = values[-1][1] - source_start
         return LinearTimeMap(values)
+
+    @staticmethod
+    def _local_shift_plan(clip, shift):
+        """Everything on a retimable clip that is written on its local clock, moved by *shift*.
+
+        ``_context`` has already refused anchored items and split audio. Durations and posterOffset are relative.
+        """
+        plan = []
+        if not shift:
+            return plan
+        for child in clip:
+            if child.tag in _MARKERS and child.get("start") is not None:
+                plan.append((child, "start", _native_time(parse_seconds(child.get("start")) + shift)))
+            elif child.tag in _ANIMATED_INTRINSICS:
+                for key in child.iter("keyframe"):
+                    if key.get("time") is None:
+                        raise ValueError("Existing intrinsic keyframe is missing its local time")
+                    plan.append((key, "time", _native_time(parse_seconds(key.get("time")) + shift)))
+        return plan
 
     @staticmethod
     def _ripple_plan(clip, context, new_duration, ripple):
@@ -333,27 +453,58 @@ class RetimeEditor:
                 plan.append((sibling, _native_time(offset + delta)))
         return plan, sequence_duration, delta
 
-    def set_speed_curve(self, clip_path, speed_keyframes, ripple=True, preserve_pitch=True, frame_sampling="floor"):
-        clip, context = self._target(clip_path)
+    def _frame_sampling(self, clip, requested):
+        """The sampling to write: the caller's choice, else the clip's own, else Normal."""
+        if requested is None:
+            existing = clip.find("timeMap")
+            requested = (existing.get("frameSampling") if existing is not None else None) or "floor"
+        if requested not in FRAME_SAMPLING:
+            raise ValueError("Unsupported frame_sampling; use " + ", ".join(FRAME_SAMPLING))
+        needed = FRAME_SAMPLING[requested]
+        version = self.modifier.root.get("version", "")
+        if needed and _version_tuple(version) < _version_tuple(needed):
+            raise ValueError(f"frame_sampling {requested} needs FCPXML {needed} or later; this file is {version or 'unversioned'}")
+        return requested
+
+    def set_speed_curve(self, clip_path, speed_keyframes, ripple=True, preserve_pitch=True, frame_sampling=None,
+                        accept_fcp_export=False):
+        if not isinstance(accept_fcp_export, bool):
+            raise ValueError("accept_fcp_export must be a boolean")
+        clip, context = self._target(clip_path, accept_fcp_export=accept_fcp_export)
         if not isinstance(preserve_pitch, bool):
             raise ValueError("preserve_pitch must be a boolean")
-        if frame_sampling not in ("floor", "nearest-neighbor", "frame-blending", "optical-flow-classic", "optical-flow"):
-            raise ValueError("Unsupported frame_sampling; use floor, nearest-neighbor, frame-blending, optical-flow-classic or optical-flow")
+        frame_sampling = self._frame_sampling(clip, frame_sampling)
         points = self._inputs(speed_keyframes, context["frame_duration"])
-        mapping = self._bake(points, context["frame_duration"], context["start"], context["source_start"])
+        mapping = self._bake(points, context["frame_duration"], context["start"], context["source_start"],
+                             round_ticks=accept_fcp_export)
         source_end = mapping.points[-1][1]
         if source_end > context["asset_end"]:
             raise ValueError("Speed curve consumes source media beyond the available asset bounds")
         new_duration = points[-1][0]
+        old_end, new_end = context["start"] + context["duration"], context["start"] + new_duration
+        for mark in clip:
+            if mark.tag in _MARKERS and mark.get("start") is not None:
+                at = parse_seconds(mark.get("start"))
+                end = at + parse_seconds(mark.get("duration"))
+                # Also a range that ended inside the clip and would now be cut off; one already past it stays.
+                if not context["start"] <= at < new_end or new_end < end <= old_end:
+                    raise ValueError(f"<{mark.tag}> at {mark.get('start')} would fall outside the retimed clip")
         plan, sequence_duration, delta = self._ripple_plan(clip, context, new_duration, ripple)
         time_map = ET.Element("timeMap", preservesPitch="1" if preserve_pitch else "0", frameSampling=frame_sampling)
-        for time, value in mapping.points:
+        written, new_start = (_final_cut_points(mapping.points, context) if accept_fcp_export
+                              else (mapping.points, context["start"]))
+        local_plan = self._local_shift_plan(clip, new_start - context["start"])
+        for time, value in written:
             ET.SubElement(time_map, "timept", time=format_exact_seconds(time), value=format_exact_seconds(value), interp="linear")
         # All input, map, source-range and ripple validation completes before mutation.
         for old in clip.findall("timeMap"):
             clip.remove(old)
         index = next((i for i, child in enumerate(clip) if child.tag not in ("param", "note", "conform-rate")), len(clip))
         clip.insert(index, time_map)
+        if new_start != context["start"]:
+            clip.set("start", format_exact_seconds(new_start))
+        for element, attribute, time in local_plan:
+            element.set(attribute, format_exact_seconds(time))
         clip.set("duration", format_exact_seconds(new_duration))
         for sibling, offset in plan:
             sibling.set("offset", format_exact_seconds(offset))
@@ -379,6 +530,8 @@ class RetimeEditor:
         """
         clip, context = self._target(clip_path)
         changed = context["time_map"] is not None
+        old_map = clip.find("timeMap")
+        removed_sampling = (old_map.get("frameSampling") or "floor") if old_map is not None else None
         source_start, source_end = context["source_start"], context["source_end"]
         if changed:
             frame, origin = context["frame_duration"], context["asset_start"]
@@ -422,5 +575,6 @@ class RetimeEditor:
                 "source_end_adjustment": format_exact_seconds(end_adjustment),
                 "source_trim_change": format_exact_seconds(consumed - (context["source_end"] - context["source_start"])),
                 "source_snap_policy": "nearest source frame, at most half a frame per endpoint",
+                "removed_frame_sampling": removed_sampling,
                 "warnings": (["Source in/out were snapped to the nearest source-frame boundaries; see adjustment fields"]
                              if start_adjustment or end_adjustment else [])}
