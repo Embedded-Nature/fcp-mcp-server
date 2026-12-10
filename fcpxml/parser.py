@@ -25,6 +25,7 @@ from .models import (
 )
 from .rational import parse_seconds, rational_fps
 from .safe_xml import safe_fromstring, safe_parse
+from .source_range import find_range_faults
 
 # Maximum FCPXML file size (50 MB) — prevents memory exhaustion from crafted files
 _MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
@@ -391,6 +392,8 @@ class FCPXMLParser:
             self._parse_spine(spine, timeline)
 
         timeline.markers.extend(self._collect_markers(sequence))
+        timeline.range_faults = find_range_faults(
+            sequence, self.resources, self.formats, self.frame_rate, _STILL_EXTENSIONS)
 
         return timeline
 
@@ -455,6 +458,8 @@ class FCPXMLParser:
             effects=effects,
             volume_db=self._volume_of(elem),
             enabled=elem.get('enabled', '1') != '0',
+            element=elem.tag,
+            retimed=elem.find('timeMap') is not None,
         )
 
         clip.markers.extend(self._collect_markers(elem, offset, source_start.frames))
@@ -773,6 +778,7 @@ class FCPXMLParser:
             media=self._media_ref_for(elem), conform=conform,
             transform=transform, effects=effects, volume_db=self._volume_of(elem),
             enabled=elem.get('enabled', '1') != '0',
+            retimed=elem.find('timeMap') is not None,
         )
 
         connected.markers.extend(

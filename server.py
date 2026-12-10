@@ -70,7 +70,7 @@ from fcpxml.transcribe import transcribe  # noqa: F401  (patched by tests; see a
 from fcpxml.words import plural
 from fcpxml.writer import FCPXMLModifier
 
-__version__ = "0.38.0"
+__version__ = "0.40.0"
 
 server = Server("fcp-mcp-server", version=__version__)
 # Set after construction: the keyword arrived partway through 1.x, and both
@@ -176,6 +176,11 @@ def _env_int(name: str, default: int) -> int:
 # the entire filesystem; this stops the walk, and callers report the truncation
 # instead of presenting a partial list as if it were complete.
 MAX_DISCOVERY_FILES = _env_int("FCP_MAX_DISCOVERY_FILES", 10000)
+
+# Maximum names (files and folders) one find_footage walk looks at, media or
+# not: a drive of small files stops here instead of walking for an hour. The
+# walk also stops after footage.WALK_SECONDS and says which stopped it.
+MAX_FOOTAGE_VISITS = _env_int("FCP_MAX_FOOTAGE_VISITS", 200000)
 
 # Maximum markers written by one batch/import operation.
 MAX_BATCH_MARKERS = _env_int("FCP_MAX_BATCH_MARKERS", 10000)
@@ -1544,7 +1549,7 @@ def _legacy_tool_list() -> list[Tool]:
                 "type": "object",
                 "properties": {
                     "filepath": {"type": "string", "description": "Path to FCPXML file"},
-                    "checks": {"type": "array", "items": {"type": "string", "enum": ["all", "flash_frames", "gaps", "duplicates", "offsets"]}, "default": ["all"], "description": "Which checks to run"}
+                    "checks": {"type": "array", "items": {"type": "string", "enum": ["all", "flash_frames", "gaps", "duplicates", "offsets", "source_range"]}, "default": ["all"], "description": "Which checks to run"}
                 },
                 "required": ["filepath"]
             }
@@ -2438,7 +2443,7 @@ def _audio_lines(tl, filepath: str) -> str:
 
 SHORT_CHECK = {"Flash Frames": "flash", "Gaps": "gap", "Offline media": "offline",
                "Transition handles": "handles", "Duplicate frames": "duplicate frames",
-               "Frame rate and size": "format", "Media clock": "clock"}
+               "Frame rate and size": "format", "Media clock": "clock", "Source range": "range"}
 
 
 def _diagnose_line(tl) -> str:
@@ -3176,6 +3181,21 @@ def _offline_findings(tl):
     return out
 
 
+def _range_findings(tl):
+    """One finding per use of an asset outside the media it declares (see
+    fcpxml.source_range): WARN at one frame, FAIL beyond it."""
+    nominal = max(1, int(round(tl.frame_rate)))
+    out = []
+    for f in tl.range_faults:
+        out.append(("WARN" if f.one_frame else "FAIL", _proofs().frames_timecode(_fr(f.position, tl.frame_rate), nominal),
+                    f"{f.name}: {'audio ' if f.part else ''}source range "
+                    f"{_seconds_attr(f.used_start)} to {_seconds_attr(f.used_end)} is outside "
+                    f"{f.asset_name}, which holds {_seconds_attr(f.asset_start)} to "
+                    f"{_seconds_attr(f.asset_end)}{'' if f.enabled else ' (clip disabled)'}"
+                    f"{' (by one frame)' if f.one_frame else ''}"))
+    return out
+
+
 def _format_findings(tl, probes=None):
     """[(verdict, where, text)] per media file: a frame rate that differs
     from the sequence's is retimed by Final Cut (WARN); a picture size that
@@ -3361,6 +3381,13 @@ def _diagnose(tl, checks=("all",)) -> tuple:
         row("Offline media", offline)
         if offline:
             fixes.append("Offline media: `deliver · relink_media` points the clips at the files where they are now.")
+
+    if run_all or "source_range" in checks:
+        outside = _range_findings(tl)
+        row("Source range", outside)
+        if outside:
+            fixes.append("Source range: set each clip's start and duration inside its asset's (shown above); "
+                         "if the file really is longer, the asset's start or duration is what is wrong.")
 
     if run_all or "formats" in checks:
         probes: dict = {}
@@ -5087,7 +5114,7 @@ TASK_ACTIONS = frozenset({
     "transcribe_media", "index_build", "find_index", "find_shots",
     "detect_scenes", "scenes_split", "detect_media_silence", "remove_media_silence",
     "detect_beats", "preview_render", "preview_check", "export_role_stems",
-    "gen_fill_gap", "gen_broll", "gen_extend_clip",
+    "gen_fill_gap", "gen_broll", "gen_extend_clip", "look", "find_footage",
 })
 
 
